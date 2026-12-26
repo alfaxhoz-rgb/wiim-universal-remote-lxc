@@ -116,6 +116,48 @@ A committed release must pass validation again before cleanup. If it becomes unh
 
 Recovery is performed when the updater is invoked, not automatically at container boot. The framework and updater may still require network access to load their scripts. The service may temporarily be unavailable following a host failure or interruption during the switching phase.
 
+### Login banner and automated maintenance
+
+The integration uses a local update header rather than downloading a remote
+banner. It does not clear the terminal before printing the application name.
+The container's login profile is also migrated to a local, interactive-only
+banner that credits Edwin Gallego, Greg Thibodeaux and Community Scripts.
+Operating system, hostname and IPv4 address are resolved at login. Noninteractive
+login shells (including Proxmox Unified Updater) do not print this banner, even
+when a pseudo-terminal is attached.
+
+On new installations the profile is applied after the framework's MOTD, console
+customization and cleanup functions. On existing installations it is applied
+under the update lock before application version selection or recovery; no new
+upstream release is required. The migration recognizes the standard WiiM
+Community Scripts profile, including a copy whose clear-screen line has already
+been removed. Recognized color variants are replaced atomically. The first
+recognized original is saved once as
+`/etc/profile.d/00_lxc-details.sh.wiim-original` (root-only, not sourced at login).
+An already identical profile is not rewritten. Unknown or edited profiles,
+symlinks and deliberately absent profiles on existing installations are preserved;
+inspect a custom profile manually if it still clears the terminal. An unsafe
+profile or failed cosmetic migration does not interrupt application maintenance.
+
+For a container that still has the old profile, run the first update from the
+Proxmox host without a login shell, for example (replace 112 with the actual CT ID):
+
+```bash
+pct exec 112 -- env PHS_SILENT=1 /usr/bin/update </dev/null
+```
+
+This does not launch the old login profile before the migration can run. Subsequent
+updates can use the normal PUU workflow. The first update may install a new stable
+application release if one is available. No container reinstall or reboot is needed.
+The framework's unofficial-repository warning is intentionally retained.
+
+The audited framework version updates its own profile on successful application
+maintenance only when the file contains its lower-case repository identifier.
+The independent banner uses the human-readable Community Scripts credit instead.
+The upstream framework remains live; recheck compatibility if its profile format
+or lifecycle changes. The migration does not modify the framework, getty, SSH
+configuration or the service security settings.
+
 ### Diagnostics
 
 Run inside the LXC:
@@ -131,9 +173,9 @@ stat -c '%U:%G %a %n' /opt/wiimuniversalremote /opt/wiimuniversalremote.env
 
 If an update cannot recover, do not manually delete the transaction, staging or rollback directories without understanding their contents. Inspect the service logs and release markers, and restore a known-good backup if necessary. Do not expose the environment file or private keys in issue reports.
 
-## Validation before first publication
+## Validation and testing
 
-The non-root installation and transactional updater need end-to-end validation on a disposable Proxmox LXC. The earlier basic integration was tested by its maintainer; this hardened revision has had static checks and mocked transaction simulations, not a live deployment.
+The maintainer has validated a fresh non-root installation, service permissions, WiiM controls, LXC reboot and a no-update run on Proxmox. The login-screen clearing problem was also reproduced and the manual fix verified with Proxmox Unified Updater. This automated profile-migration revision has had static checks and Linux simulations; it still needs a live migration and fresh-install test. A real update to a newer upstream tag and rollback remain to be validated.
 
 On a Linux system with Bash 4+ and GNU utilities, run the offline tests:
 
@@ -142,9 +184,10 @@ bash -n ct/wiimuniversalremote.sh
 bash -n install/wiimuniversalremote-install.sh
 python3 -m json.tool json/wiimuniversalremote.json >/dev/null
 bash tests/test-update.sh
+bash tests/test-login-profile.sh
 ```
 
-The transaction tests simulate service operations, ownership, application builds and HTTP responses; they do not contact upstream or run a real build or Proxmox service.
+The transaction tests simulate service operations, ownership, application builds and HTTP responses; they do not contact upstream or run a real build or Proxmox service. The login-profile tests use temporary files, simulated root ownership and real Linux pseudo-terminals (util-linux script); they never write to the system profile directory. Validate the new login-profile migration on a disposable LXC and through PUU before treating the revision as live-tested.
 
 Recommended live validation checklist:
 

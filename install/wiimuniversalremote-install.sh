@@ -235,6 +235,161 @@ mv -fT -- "$WIIM_STAGING_VERSION_FILE" "$WIIM_VERSION_FILE"
 sync -f "$WIIM_VERSION_FILE"
 msg_ok "Installed WiiM Universal Remote ${WIIM_VERSION}"
 
+# BEGIN LOGIN PROFILE HELPERS
+# Keep this block identical in the CT and install scripts: no extra network fetch.
+function wiim_render_login_profile() {
+  cat <<'PROFILE'
+# WiiM Universal Remote LXC integration: managed login profile (v1).
+# Display only in interactive login shells; never clear the terminal.
+case "$-" in
+  *i*)
+    if [ -t 1 ]; then
+      (
+        if [ "${TERM:-dumb}" != dumb ]; then
+          label_color=$(printf '\033[33m')
+          value_color=$(printf '\033[1;92m')
+          reset_color=$(printf '\033[0m')
+        else
+          label_color= value_color= reset_color=
+        fi
+        os=$(if [ -r /etc/os-release ]; then
+          . /etc/os-release
+        fi
+        printf '%s - Version: %s' "${NAME:-Linux}" "${VERSION_ID:-unknown}")
+        host=$(hostname 2>/dev/null || uname -n 2>/dev/null || printf 'Unknown')
+        address=$(ip -4 route get 1 2>/dev/null |
+          sed -n 's/.* src \([0-9.]\+\).*/\1/p' | head -n 1) || address=
+        printf '\n%sWiiM Universal Remote LXC Container%s\n\n' "$label_color" "$reset_color"
+        printf '  %sMaintainer:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'Edwin Gallego (alfaxhoz-rgb)' "$reset_color"
+        printf '  %sGitHub:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'https://github.com/alfaxhoz-rgb/wiim-universal-remote-lxc' "$reset_color"
+        printf '  %sOriginal application:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'Greg Thibodeaux (gthibo)' "$reset_color"
+        printf '  %sSource:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'https://github.com/gthibo/wiim-universal-remote' "$reset_color"
+        # Keep this credit human-readable; the upstream MOTD updater uses a
+        # case-sensitive ownership check for its own repository slug.
+        printf '  %sFramework:%s %s%s%s\n\n' "$label_color" "$reset_color" "$value_color" 'Community Scripts' "$reset_color"
+        printf '  %sOS:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" "$os" "$reset_color"
+        printf '  %sHostname:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" "$host" "$reset_color"
+        printf '  %sIP Address:%s %s%s%s\n\n' "$label_color" "$reset_color" "$value_color" "${address:-Unavailable}" "$reset_color"
+      )
+    fi
+    ;;
+esac
+PROFILE
+}
+
+# Recognize only the audited standard framework banner for this application,
+# including the version with its first (clear-screen) line manually removed.
+# Ignore SGR colors and the known standard icons, not arbitrary extra lines.
+function wiim_is_standard_login_profile() {
+  local file="$1" normalized clear_line os_line ip_line
+  local esc=$'\033'
+  local -a lines=()
+  normalized=$(sed -E \
+    -e "s/${esc}\\[[0-9;]*m//g" \
+    -e 's/\\033\[[0-9;]*m//g' \
+    -e 's/^echo -e " *(🌐|🖥️|🏠|💡)? */echo -e "/' -- "$file") || return 1
+  mapfile -t lines <<<"$normalized"
+  clear_line=$(cat <<'CLEAR'
+[ -z "${SSH_CONNECTION:-}${SSH_TTY:-}" ] && [ -t 1 ] && printf '\033[3J\033[H\033[2J'
+CLEAR
+)
+  if [[ "${lines[0]:-}" == "$clear_line" ]]; then
+    lines=("${lines[@]:1}")
+  fi
+  [[ ${#lines[@]} -eq 8 ]] || return 1
+  os_line=$(cat <<'OS'
+echo -e "OS: $(if [ -r /etc/os-release ]; then . /etc/os-release; fi; echo "${NAME:-Linux} - Version: ${VERSION_ID:-rolling}")"
+OS
+)
+  ip_line=$(cat <<'IP'
+echo -e "IP Address: $(ip -4 route get 1 2>/dev/null | sed -n 's/.* src \([0-9.]\+\).*/\1/p' | head -1)"
+IP
+)
+  [[ "${lines[0]}" == 'echo ""' &&
+     "${lines[1]}" == 'echo -e "WiiM Universal Remote LXC Container"' &&
+     "${lines[2]}" == 'echo -e "Provided by: community-scripts ORG | GitHub: https://github.com/community-scripts/ProxmoxVE"' &&
+     "${lines[3]}" == 'echo ""' &&
+     "${lines[4]}" == "$os_line" &&
+     "${lines[7]}" == 'echo ""' ]] || return 1
+  local host_re='^echo -e "Hostname: [A-Za-z0-9._-]+"$'
+  local ip_re='^echo -e "IP Address: [0-9]{1,3}(\.[0-9]{1,3}){3}"$'
+  [[ "${lines[5]}" == 'echo -e "Hostname: $(uname -n)"' ||
+     "${lines[5]}" =~ $host_re ]] || return 1
+  [[ "${lines[6]}" == "$ip_line" ||
+     "${lines[6]}" =~ $ip_re ]]
+}
+
+# Replace only a recognized framework profile; never overwrite user changes,
+# symlinks or an unsafe file. Leave a deliberately absent profile alone on update.
+function wiim_configure_login_profile() {
+  local profile="$1" mode="$2" tmp backup snapshot permissions
+  backup="${profile}.wiim-original"
+  [[ "$mode" == install || "$mode" == update ]] || return 1
+  if [[ -L "$profile" || ( -e "$profile" && ! -f "$profile" ) ]]; then
+    msg_warn "Login profile is not a regular file; leaving it unchanged"
+    return 0
+  fi
+  if [[ ! -e "$profile" && "$mode" == update ]]; then
+    return 0
+  fi
+  if [[ -f "$profile" ]]; then
+    [[ "$(stat -c '%u:%g' -- "$profile")" == '0:0' ]] || return 1
+    permissions=$(stat -c '%a' -- "$profile") || return 1
+    [[ "$permissions" =~ ^[0-7]{3,4}$ ]] || return 1
+    (( (8#$permissions & 022) == 0 )) || return 1
+  fi
+  tmp=$(mktemp "${profile}.new.XXXXXX") || return 1
+  if ! wiim_render_login_profile >"$tmp" || ! sh -n "$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  if [[ -f "$profile" ]]; then
+    if cmp -s -- "$profile" "$tmp"; then
+      rm -f -- "$tmp"
+      return 0
+    fi
+    if ! wiim_is_standard_login_profile "$profile"; then
+      rm -f -- "$tmp"
+      msg_warn "Custom or unrecognized login profile preserved; inspect it manually if it clears the terminal"
+      return 0
+    fi
+    # Save a snapshot of the recognized contents, once, outside the
+    # profile.d *.sh glob. Refuse an unexpected backup object.
+    snapshot=$(mktemp "${profile}.backup.XXXXXX") || { rm -f -- "$tmp"; return 1; }
+    if ! cp -- "$profile" "$snapshot" || ! chown root:root "$snapshot" ||
+       ! chmod 600 "$snapshot" || ! wiim_is_standard_login_profile "$snapshot"; then
+      rm -f -- "$tmp" "$snapshot"
+      return 1
+    fi
+    if [[ -e "$backup" || -L "$backup" ]]; then
+      if [[ ! -f "$backup" || -L "$backup" ||
+            "$(stat -c '%u:%g:%a' -- "$backup")" != '0:0:600' ]]; then
+        rm -f -- "$tmp" "$snapshot"
+        return 1
+      fi
+    elif ! ln -- "$snapshot" "$backup"; then
+      rm -f -- "$tmp" "$snapshot"
+      return 1
+    fi
+    if ! cmp -s -- "$profile" "$snapshot" || [[ -L "$profile" ]]; then
+      rm -f -- "$tmp" "$snapshot"
+      return 1
+    fi
+    rm -f -- "$snapshot"
+  fi
+  if ! chown root:root "$tmp" || ! chmod 755 "$tmp" ||
+     ! mv -fT -- "$tmp" "$profile"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  msg_ok "Configured WiiM Universal Remote login profile"
+  return 0
+}
+# END LOGIN PROFILE HELPERS
+
 motd_ssh
 customize
 cleanup_lxc
+if ! wiim_configure_login_profile /etc/profile.d/00_lxc-details.sh install; then
+  msg_warn "Unable to configure the login profile; application installation completed"
+fi
