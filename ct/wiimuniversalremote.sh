@@ -24,6 +24,20 @@ if ! declare -F header_info variables color catch_errors start >/dev/null; then
   printf '%s\n' "Unable to load the Community Scripts framework" >&2
   exit 1
 fi
+
+# Local header for this independent installer.
+# Preserve terminal history and avoid remote header lookups.
+function header_info() {
+  printf '\n'
+  printf '%s\n' "WiiM Universal Remote"
+  printf '%s\n' "------------------------------------------------------------"
+  printf '%s\n' "Native Proxmox LXC Installer"
+  printf '%s\n' "Maintainer: Edwin Gallego (alfaxhoz-rgb)"
+  printf '%s\n' "Original application: Greg Thibodeaux (gthibo)"
+  printf '%s\n' "Powered by Community Scripts"
+  printf '\n'
+}
+
 header_info "$APP"
 variables
 color
@@ -360,7 +374,6 @@ function wiim_prepare_staging() {
 }
 
 function update_script() {
-  header_info
   if [[ $EUID -ne 0 ]]; then
     msg_error "Run the update as root inside the LXC"
     exit 1
