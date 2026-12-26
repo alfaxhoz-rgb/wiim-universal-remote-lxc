@@ -1,0 +1,60 @@
+{
+  "name": "WiiM Universal Remote",
+  "slug": "wiimuniversalremote",
+  "categories": [
+    13,
+    16
+  ],
+  "date_created": "2026-12-24",
+  "type": "ct",
+  "updateable": true,
+  "privileged": false,
+  "interface_port": 3000,
+  "documentation": "https://github.com/gthibo/wiim-universal-remote#readme",
+  "website": "https://github.com/gthibo/wiim-universal-remote",
+  "repository": "https://github.com/gthibo/wiim-universal-remote",
+  "architectures": [
+    "amd64"
+  ],
+  "platforms": [
+    "pve"
+  ],
+  "logo": "https://raw.githubusercontent.com/gthibo/wiim-universal-remote/main/public/icon-192.png",
+  "description": "WiiM Universal Remote is a browser-based remote control for WiiM audio devices. It provides a web interface for playback, volume, and device controls on a local network.",
+  "install_methods": [
+    {
+      "type": "default",
+      "script": "ct/wiimuniversalremote.sh",
+      "config_path": "/opt/wiimuniversalremote.env",
+      "resources": {
+        "cpu": 1,
+        "ram": 1024,
+        "hdd": 7,
+        "os": "Debian",
+        "version": "13"
+      }
+    }
+  ],
+  "default_credentials": {
+    "username": null,
+    "password": null
+  },
+  "notes": [
+    {
+      "text": "No authentication token is set by default. Keep the application on a trusted LAN; configure REMOTE_TOKEN in the environment file if needed.",
+      "type": "warning"
+    },
+    {
+      "text": "After modifying the environment file, restart the wiimuniversalremote service to apply the changes.",
+      "type": "info"
+    },
+    {
+      "text": "The application runs as the nextjs system user in the nodejs group. Application files are owned by root and are read-only to the service.",
+      "type": "info"
+    },
+    {
+      "text": "Updates use stable tags from the original gthibo/wiim-universal-remote repository. Staging may require additional free disk space and memory.",
+      "type": "info"
+    }
+  ]
+}

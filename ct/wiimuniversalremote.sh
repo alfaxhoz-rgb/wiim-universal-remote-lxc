@@ -1,0 +1,512 @@
+#!/usr/bin/env bash
+_CS_DEFAULT_URL="https://raw.githubusercontent.com/alfaxhoz-rgb/wiim-universal-remote-lxc/main"
+_cs_boot="${COMMUNITY_SCRIPTS_CORE_DIR:-$(dirname "${BASH_SOURCE[0]}")/../../core}/core/build.func"
+source "$_cs_boot" 2>/dev/null || source <(curl -fsSL "${COMMUNITY_SCRIPTS_CORE_URL:-https://raw.githubusercontent.com/community-scripts/core/main}/core/build.func")
+
+# Copyright (c) 2021-2026 community-scripts ORG
+# Copyright (c) 2026 Edwin Gallego
+# Author: Edwin Gallego (alfaxhoz-rgb)
+# License: MIT | https://github.com/alfaxhoz-rgb/wiim-universal-remote-lxc/blob/main/LICENSE
+# Source: https://github.com/gthibo/wiim-universal-remote
+
+APP="WiiM Universal Remote"
+var_tags="${var_tags:-media;remote;wiim}"
+var_cpu="${var_cpu:-1}"
+var_ram="${var_ram:-1024}"
+var_disk="${var_disk:-7}"
+var_os="${var_os:-debian}"
+var_version="${var_version:-13}"
+var_arm64="${var_arm64:-no}" # ARM64 native installation has not been tested.
+var_unprivileged="${var_unprivileged:-1}"
+
+# A failed framework download must not be mistaken for a successful install.
+if ! declare -F header_info variables color catch_errors start >/dev/null; then
+  printf '%s\n' "Unable to load the Community Scripts framework" >&2
+  exit 1
+fi
+header_info "$APP"
+variables
+color
+catch_errors
+
+# Update helpers use the paths scoped to update_script. All application and
+# transaction files are maintained by root, never by the runtime account.
+function wiim_valid_version() {
+  [[ "$1" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+}
+
+function wiim_newer_version() {
+  wiim_valid_version "$1" && wiim_valid_version "$2" &&
+    [[ "$1" != "$2" ]] && version_gt "$1" "$2"
+}
+
+function wiim_private_file() {
+  [[ -f "$1" && ! -L "$1" ]] &&
+    [[ "$(stat -c '%u:%g:%a' -- "$1")" == '0:0:600' ]]
+}
+
+function wiim_read_version() {
+  local value
+  wiim_private_file "$1" || return 1
+  value=$(<"$1") || return 1
+  wiim_valid_version "$value" || return 1
+  printf '%s\n' "$value"
+}
+
+# Atomically replace a root-only file, then synchronize its filesystem.
+function wiim_write_private_file() {
+  local file="$1" tmp
+  shift
+  tmp=$(mktemp "${file}.XXXXXX") || return 1
+  if ! printf '%s\n' "$@" >"$tmp" ||
+     ! chown root:root "$tmp" || ! chmod 600 "$tmp" ||
+     ! sync -f "$tmp" || ! mv -fT -- "$tmp" "$file"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  sync -f "$file"
+}
+
+function wiim_write_version() {
+  wiim_valid_version "$2" || return 1
+  wiim_write_private_file "$1" "$2"
+}
+
+function wiim_write_transaction() {
+  local state="$1" previous="$2" target="$3"
+  case "$state" in
+    PREPARED|SWITCHING|TESTING|COMMITTED|CLEANING|ROLLING_BACK) ;;
+    *) return 1 ;;
+  esac
+  wiim_newer_version "$target" "$previous" || return 1
+  wiim_write_private_file "$WIIM_TX_FILE" \
+    "STATE=$state" "PREVIOUS_VERSION=$previous" "TARGET_VERSION=$target"
+}
+
+function wiim_read_transaction() {
+  local -a lines=()
+  local state previous target
+  wiim_private_file "$WIIM_TX_FILE" || return 1
+  mapfile -t lines <"$WIIM_TX_FILE" || return 1
+  [[ ${#lines[@]} -eq 3 ]] || return 1
+  [[ "${lines[0]}" == STATE=* && "${lines[1]}" == PREVIOUS_VERSION=* &&
+     "${lines[2]}" == TARGET_VERSION=* ]] || return 1
+  state="${lines[0]#STATE=}"
+  previous="${lines[1]#PREVIOUS_VERSION=}"
+  target="${lines[2]#TARGET_VERSION=}"
+  case "$state" in
+    PREPARED|SWITCHING|TESTING|COMMITTED|CLEANING|ROLLING_BACK) ;;
+    *) return 1 ;;
+  esac
+  wiim_newer_version "$target" "$previous" || return 1
+  WIIM_TX_STATE="$state"
+  WIIM_TX_PREVIOUS_VERSION="$previous"
+  WIIM_TX_TARGET_VERSION="$target"
+}
+
+function wiim_exists() {
+  [[ -e "$1" || -L "$1" ]]
+}
+
+# These directories must never be symlinks or mount points. The renames must
+# remain on one filesystem, otherwise a rename could turn into a copy.
+function wiim_validate_layout() {
+  local path parent_device
+  parent_device=$(stat -c '%d' -- "$WIIM_PARENT") || return 1
+  for path in "$WIIM_APP_DIR" "$WIIM_STAGING_DIR" "$WIIM_ROLLBACK_DIR"; do
+    if wiim_exists "$path"; then
+      [[ -d "$path" && ! -L "$path" ]] || return 1
+      [[ "$(stat -c '%d' -- "$path")" == "$parent_device" ]] || return 1
+      [[ "$(stat -c '%u:%g' -- "$path")" == '0:0' ]] || return 1
+      if mountpoint -q -- "$path"; then return 1; fi
+    fi
+  done
+  return 0
+}
+
+# A candidate which failed its health check may have broken application files.
+# Its identity can still be checked separately from its runtime readiness.
+function wiim_identify_app() {
+  local actual
+  [[ -d "$1" && ! -L "$1" ]] || return 1
+  actual=$(wiim_read_version "$1/.installed-version") || return 1
+  [[ "$actual" == "$2" ]]
+}
+
+function wiim_validate_app_version() {
+  wiim_identify_app "$1" "$2" || return 1
+  [[ -s "$1/.next/standalone/server.js" &&
+     -d "$1/.next/standalone/.next/static" &&
+     -d "$1/.next/standalone/public" ]]
+}
+
+function wiim_health_check() {
+  local attempt status
+  for ((attempt = 1; attempt <= 15; attempt++)); do
+    if systemctl is-active --quiet wiimuniversalremote &&
+       status=$(curl --noproxy '*' --connect-timeout 2 --max-time 5 \
+         --silent --show-error --output /dev/null --write-out '%{http_code}' \
+         http://127.0.0.1:3000/api/health) &&
+       [[ "$status" == '200' ]] &&
+       systemctl is-active --quiet wiimuniversalremote; then
+      return 0
+    fi
+    if ((attempt < 15)); then sleep 2; fi
+  done
+  return 1
+}
+
+function wiim_remove_staging() {
+  wiim_validate_layout || return 1
+  if wiim_exists "$WIIM_STAGE_VERSION_FILE"; then
+    [[ -f "$WIIM_STAGE_VERSION_FILE" && ! -L "$WIIM_STAGE_VERSION_FILE" ]] || return 1
+  fi
+  rm -rf --one-file-system -- "$WIIM_STAGING_DIR" || return 1
+  rm -f -- "$WIIM_STAGE_VERSION_FILE" || return 1
+  sync -f "$WIIM_PARENT" && sync -f "$HOME"
+}
+
+# A PREPARED/SWITCHING/TESTING transaction is not committed. Restore the old
+# version using the internal markers, not just the existence of a directory.
+function wiim_rollback() {
+  local previous="$1" target="$2" state="$3" installed
+  wiim_validate_layout || return 1
+  installed=$(wiim_read_version "$WIIM_VERSION_FILE") || return 1
+  [[ "$installed" == "$previous" || "$installed" == "$target" ]] || return 1
+
+  if [[ -d "$WIIM_ROLLBACK_DIR" ]]; then
+    wiim_validate_app_version "$WIIM_ROLLBACK_DIR" "$previous" || return 1
+    # Both candidate directories cannot exist during a valid transaction.
+    if [[ -d "$WIIM_APP_DIR" && -d "$WIIM_STAGING_DIR" ]]; then return 1; fi
+    if [[ -d "$WIIM_APP_DIR" ]]; then
+      wiim_identify_app "$WIIM_APP_DIR" "$target" || return 1
+    elif [[ -d "$WIIM_STAGING_DIR" ]]; then
+      wiim_identify_app "$WIIM_STAGING_DIR" "$target" || return 1
+    fi
+  else
+    # The switch may not have started, or a previous recovery already moved
+    # the old version back. TESTING always requires a rollback directory.
+    [[ "$state" != 'TESTING' ]] || return 1
+    wiim_validate_app_version "$WIIM_APP_DIR" "$previous" || return 1
+    if [[ -d "$WIIM_STAGING_DIR" ]]; then
+      wiim_identify_app "$WIIM_STAGING_DIR" "$target" || return 1
+    fi
+  fi
+
+  wiim_write_transaction ROLLING_BACK "$previous" "$target" || return 1
+  msg_info "Restoring WiiM Universal Remote ${previous}"
+  if [[ -d "$WIIM_ROLLBACK_DIR" ]]; then
+    systemctl stop wiimuniversalremote || return 1
+    if [[ -d "$WIIM_APP_DIR" ]]; then
+      mv -T -- "$WIIM_APP_DIR" "$WIIM_STAGING_DIR" || return 1
+      sync -f "$WIIM_PARENT" || return 1
+    fi
+    mv -T -- "$WIIM_ROLLBACK_DIR" "$WIIM_APP_DIR" || return 1
+    sync -f "$WIIM_PARENT" || return 1
+  fi
+
+  wiim_validate_app_version "$WIIM_APP_DIR" "$previous" || return 1
+  systemctl start wiimuniversalremote || return 1
+  wiim_health_check || return 1
+  wiim_write_version "$WIIM_VERSION_FILE" "$previous" || return 1
+  # The old service and its version are now restored. End the transaction
+  # before deleting staging, so interrupted cleanup cannot prevent recovery.
+  rm -f -- "$WIIM_TX_FILE" || return 1
+  sync -f "$WIIM_PARENT" || return 1
+  wiim_remove_staging || return 1
+  msg_ok "Restored WiiM Universal Remote ${previous}"
+  return 0
+}
+
+function wiim_switch_version() {
+  local previous="$1" target="$2" installed staged
+  wiim_newer_version "$target" "$previous" || return 1
+  wiim_validate_layout || return 1
+  if wiim_exists "$WIIM_TX_FILE" || wiim_exists "$WIIM_ROLLBACK_DIR"; then return 1; fi
+  wiim_validate_app_version "$WIIM_APP_DIR" "$previous" || return 1
+  wiim_validate_app_version "$WIIM_STAGING_DIR" "$target" || return 1
+  installed=$(wiim_read_version "$WIIM_VERSION_FILE") || return 1
+  staged=$(wiim_read_version "$WIIM_STAGE_VERSION_FILE") || return 1
+  [[ "$installed" == "$previous" && "$staged" == "$target" ]] || return 1
+  wiim_health_check || return 1
+  sync -f "$WIIM_STAGING_DIR" || return 1
+
+  wiim_write_transaction PREPARED "$previous" "$target" || return 1
+  wiim_write_transaction SWITCHING "$previous" "$target" || return 1
+  msg_info "Switching WiiM Universal Remote to ${target}"
+  systemctl stop wiimuniversalremote || return 1
+  mv -T -- "$WIIM_APP_DIR" "$WIIM_ROLLBACK_DIR" || return 1
+  sync -f "$WIIM_PARENT" || return 1
+  mv -T -- "$WIIM_STAGING_DIR" "$WIIM_APP_DIR" || return 1
+  sync -f "$WIIM_PARENT" || return 1
+  wiim_validate_app_version "$WIIM_APP_DIR" "$target" || return 1
+  wiim_validate_app_version "$WIIM_ROLLBACK_DIR" "$previous" || return 1
+  if wiim_exists "$WIIM_STAGING_DIR"; then return 1; fi
+
+  wiim_write_transaction TESTING "$previous" "$target" || return 1
+  systemctl start wiimuniversalremote || return 1
+  wiim_health_check || return 1
+  wiim_write_version "$WIIM_VERSION_FILE" "$target" || return 1
+  wiim_write_transaction COMMITTED "$previous" "$target"
+}
+
+# CLEANING is durable before the old tree is removed. Recovery can therefore
+# resume even if an interruption occurred halfway through deleting that tree.
+function wiim_finalize_transaction() {
+  local state previous target installed staged
+  wiim_read_transaction || return 1
+  state="$WIIM_TX_STATE" previous="$WIIM_TX_PREVIOUS_VERSION" target="$WIIM_TX_TARGET_VERSION"
+  [[ "$state" == 'COMMITTED' || "$state" == 'CLEANING' ]] || return 1
+  wiim_validate_layout || return 1
+  if wiim_exists "$WIIM_STAGING_DIR"; then return 1; fi
+  installed=$(wiim_read_version "$WIIM_VERSION_FILE") || return 1
+  [[ "$installed" == "$target" ]] || return 1
+  wiim_validate_app_version "$WIIM_APP_DIR" "$target" || return 1
+  if wiim_exists "$WIIM_STAGE_VERSION_FILE"; then
+    staged=$(wiim_read_version "$WIIM_STAGE_VERSION_FILE") || return 1
+    [[ "$staged" == "$target" ]] || return 1
+  fi
+  systemctl start wiimuniversalremote || return 1
+  wiim_health_check || return 1
+  sync -f "$WIIM_VERSION_FILE" || return 1
+  sync -f "$WIIM_TX_FILE" || return 1
+  if [[ "$state" == 'COMMITTED' ]]; then
+    wiim_validate_app_version "$WIIM_ROLLBACK_DIR" "$previous" || return 1
+    wiim_write_transaction CLEANING "$previous" "$target" || return 1
+  fi
+  msg_info "Finalizing WiiM Universal Remote ${target}"
+  rm -rf --one-file-system -- "$WIIM_ROLLBACK_DIR" || return 1
+  sync -f "$WIIM_PARENT" || return 1
+  rm -f -- "$WIIM_STAGE_VERSION_FILE" || return 1
+  sync -f "$HOME" || return 1
+  rm -f -- "$WIIM_TX_FILE" || return 1
+  sync -f "$WIIM_PARENT" || return 1
+  msg_ok "Updated WiiM Universal Remote to ${target}"
+  return 0
+}
+
+function wiim_recover_transaction() {
+  local state previous target installed
+  wiim_validate_layout || return 1
+  if ! wiim_exists "$WIIM_TX_FILE"; then
+    # An unexplained rollback directory must never be deleted automatically.
+    if wiim_exists "$WIIM_ROLLBACK_DIR"; then return 1; fi
+    return 0
+  fi
+  wiim_read_transaction || return 1
+  state="$WIIM_TX_STATE" previous="$WIIM_TX_PREVIOUS_VERSION" target="$WIIM_TX_TARGET_VERSION"
+  installed=$(wiim_read_version "$WIIM_VERSION_FILE") || return 1
+  [[ "$installed" == "$previous" || "$installed" == "$target" ]] || return 1
+  msg_info "Recovering interrupted WiiM Universal Remote transaction (${state})"
+  case "$state" in
+    PREPARED)
+      [[ "$installed" == "$previous" ]] || return 1
+      if wiim_exists "$WIIM_ROLLBACK_DIR"; then return 1; fi
+      wiim_validate_app_version "$WIIM_APP_DIR" "$previous" || return 1
+      if [[ -d "$WIIM_STAGING_DIR" ]]; then
+        wiim_identify_app "$WIIM_STAGING_DIR" "$target" || return 1
+      fi
+      systemctl start wiimuniversalremote || return 1
+      wiim_health_check || return 1
+      rm -f -- "$WIIM_TX_FILE" || return 1
+      sync -f "$WIIM_PARENT" || return 1
+      wiim_remove_staging || return 1
+      msg_ok "Cancelled interrupted WiiM Universal Remote preparation"
+      ;;
+    SWITCHING|TESTING|ROLLING_BACK)
+      wiim_rollback "$previous" "$target" "$state" || return 1
+      ;;
+    COMMITTED|CLEANING)
+      wiim_finalize_transaction || return 1
+      ;;
+  esac
+  return 0
+}
+
+function wiim_prepare_staging() {
+  local target="$1" staged
+  wiim_remove_staging || return 1
+  install -d -o root -g root -m 0755 "$WIIM_STAGING_DIR" || return 1
+  # Use a separate stamp so the official Community Scripts tag helper cannot
+  # change the installed-version marker before the build and health checks.
+  msg_info "Downloading official WiiM Universal Remote ${target}"
+  var_appversion="" fetch_and_deploy_gh_tag \
+    "wiimuniversalremote-staging" "gthibo/wiim-universal-remote" \
+    "$target" "$WIIM_STAGING_DIR" || return 1
+  [[ -f "$WIIM_STAGE_VERSION_FILE" && ! -L "$WIIM_STAGE_VERSION_FILE" ]] || return 1
+  chown root:root "$WIIM_STAGE_VERSION_FILE" || return 1
+  chmod 600 "$WIIM_STAGE_VERSION_FILE" || return 1
+  staged=$(wiim_read_version "$WIIM_STAGE_VERSION_FILE") || return 1
+  [[ "$staged" == "$target" ]] || return 1
+  msg_info "Building WiiM Universal Remote in staging"
+  (
+    cd "$WIIM_STAGING_DIR" || exit 1
+    export NEXT_TELEMETRY_DISABLED=1
+    [[ -f package.json && -f package-lock.json ]] || exit 1
+    $STD npm ci || exit 1
+    $STD npm run build || exit 1
+    [[ -s .next/standalone/server.js && -d .next/static && -d public ]] || exit 1
+    cp -a .next/static .next/standalone/.next/ || exit 1
+    cp -a public .next/standalone/ || exit 1
+    rm -rf -- node_modules .next/cache || exit 1
+  ) || return 1
+  chown -R root:root "$WIIM_STAGING_DIR" || return 1
+  chmod -R u=rwX,go=rX "$WIIM_STAGING_DIR" || return 1
+  if wiim_exists "$WIIM_STAGING_DIR/.installed-version"; then return 1; fi
+  wiim_write_version "$WIIM_STAGING_DIR/.installed-version" "$target" || return 1
+  wiim_validate_app_version "$WIIM_STAGING_DIR" "$target" || return 1
+  msg_ok "Built and validated staged WiiM Universal Remote ${target}"
+  return 0
+}
+
+function update_script() {
+  header_info
+  if [[ $EUID -ne 0 ]]; then
+    msg_error "Run the update as root inside the LXC"
+    exit 1
+  fi
+  local HOME=/root
+  export HOME
+  local WIIM_PARENT=/opt
+  local WIIM_APP_DIR="$WIIM_PARENT/wiimuniversalremote"
+  local WIIM_STAGING_DIR="$WIIM_APP_DIR.staging"
+  local WIIM_ROLLBACK_DIR="$WIIM_APP_DIR.rollback"
+  local WIIM_TX_FILE="$WIIM_PARENT/.wiimuniversalremote.transaction"
+  local WIIM_VERSION_FILE="$HOME/.wiimuniversalremote"
+  local WIIM_STAGE_VERSION_FILE="$HOME/.wiimuniversalremote-staging"
+  local WIIM_TX_STATE WIIM_TX_PREVIOUS_VERSION WIIM_TX_TARGET_VERSION
+  local lock_dir=/run/wiimuniversalremote-update lock_fd current target node_version
+  local runtime_uid runtime_gid
+
+  if ! command -v flock >/dev/null || ! command -v mountpoint >/dev/null; then
+    msg_error "flock and mountpoint are required for safe updates"
+    exit 1
+  fi
+  # This lock is inside a root-owned private directory and is never unlinked.
+  if ! wiim_exists "$lock_dir"; then
+    # Another updater may have created it concurrently; validate below.
+    if ! mkdir -m 0700 -- "$lock_dir" && ! wiim_exists "$lock_dir"; then
+      msg_error "Unable to create WiiM Universal Remote lock directory"
+      exit 1
+    fi
+  fi
+  if [[ ! -d "$lock_dir" || -L "$lock_dir" ||
+        "$(stat -c '%u:%g:%a' -- "$lock_dir")" != '0:0:700' ]]; then
+    msg_error "Unsafe WiiM Universal Remote lock directory"
+    exit 1
+  fi
+  if wiim_exists "$lock_dir/update.lock"; then
+    if [[ ! -f "$lock_dir/update.lock" || -L "$lock_dir/update.lock" ]]; then
+      msg_error "Unsafe WiiM Universal Remote lock file"
+      exit 1
+    fi
+  fi
+  if ! exec {lock_fd}>"$lock_dir/update.lock"; then
+    msg_error "Unable to open WiiM Universal Remote lock file"
+    exit 1
+  fi
+  if ! flock -n "$lock_fd"; then
+    msg_error "Another WiiM Universal Remote update is already running"
+    exit 1
+  fi
+
+  # Recover before resource checks, downloads or version lookups. Do not
+  # immediately retry a failed release when a prior transaction was recovered.
+  if wiim_exists "$WIIM_TX_FILE"; then
+    if ! wiim_recover_transaction; then
+      msg_error "Transaction recovery failed. Manual inspection is required"
+      exit 1
+    fi
+    msg_ok "Recovery completed. Run update again to check for new versions"
+    exit 0
+  fi
+  if ! wiim_recover_transaction; then
+    msg_error "Unexpected application directory layout. Manual inspection is required"
+    exit 1
+  fi
+  if ! current=$(wiim_read_version "$WIIM_VERSION_FILE") ||
+     ! wiim_validate_app_version "$WIIM_APP_DIR" "$current"; then
+    msg_error "Missing or inconsistent installed version; this updater requires the current LXC installer"
+    exit 1
+  fi
+  if ! runtime_uid=$(id -u nextjs) || ! runtime_gid=$(id -g nextjs) ||
+     [[ ! "$runtime_uid" =~ ^[0-9]+$ || ! "$runtime_gid" =~ ^[0-9]+$ ]] ||
+     ((runtime_uid == 0 || runtime_uid >= 1000 || runtime_gid == 0 || runtime_gid >= 1000)) ||
+     [[ "$(systemctl show -p User --value wiimuniversalremote)" != 'nextjs' ||
+        "$(systemctl show -p Group --value wiimuniversalremote)" != 'nodejs' ||
+        "$(id -gn nextjs)" != 'nodejs' ||
+        "$(id -G nextjs)" != "$runtime_gid" ]]; then
+    msg_error "Unexpected service account. Manual inspection is required"
+    exit 1
+  fi
+  if ! wiim_health_check; then
+    msg_error "The installed WiiM Universal Remote service is not healthy"
+    exit 1
+  fi
+  # Clean residue from an interrupted pre-switch build before checking space.
+  if ! wiim_remove_staging; then
+    msg_error "Unable to clean abandoned staging files safely"
+    exit 1
+  fi
+  check_container_storage
+  check_container_resources
+
+  msg_info "Checking official WiiM Universal Remote version"
+  if ! target=$(get_latest_gh_tag "gthibo/wiim-universal-remote" "v") ||
+     ! wiim_valid_version "$target"; then
+    msg_error "Unable to retrieve a supported official stable tag"
+    exit 1
+  fi
+  if [[ "$current" == "$target" ]]; then
+    msg_ok "No update available: WiiM Universal Remote (${current})"
+    exit 0
+  fi
+  if ! wiim_newer_version "$target" "$current"; then
+    msg_error "Downgrade refused: ${current} -> ${target}"
+    exit 1
+  fi
+  # Keep the active runtime unchanged during the application transaction.
+  if ! node_version=$(node --version) || [[ "$node_version" != v22.* ]] ||
+     ! command -v npm >/dev/null; then
+    msg_error "Node.js 22 and npm are required for this update"
+    exit 1
+  fi
+  msg_ok "Official update available: ${current} -> ${target}"
+  if ! wiim_prepare_staging "$target"; then
+    # No service stop or directory switch occurred. The production copy stays
+    # installed. Cleanup is best effort and can also be retried next time.
+    if ! wiim_remove_staging; then msg_warn "Staging cleanup failed; inspect free disk space"; fi
+    msg_error "Staging failed; the installed version was not replaced"
+    exit 1
+  fi
+
+  if ! wiim_switch_version "$current" "$target"; then
+    if wiim_exists "$WIIM_TX_FILE"; then
+      msg_info "Attempting automatic transaction recovery"
+      if ! wiim_recover_transaction; then
+        msg_error "Automatic recovery failed. Manual inspection is required"
+        exit 1
+      fi
+      msg_error "Update transaction reported an error; recovery completed. Run update again to check the installed version"
+    else
+      # No durable transaction: production was not switched.
+      if ! wiim_remove_staging; then msg_warn "Staging cleanup failed"; fi
+      msg_error "Unable to start the update transaction"
+    fi
+    exit 1
+  fi
+  if ! wiim_finalize_transaction; then
+    msg_error "Update finalization failed. Run update again to resume recovery"
+    exit 1
+  fi
+  exit 0
+}
+
+start
+build_container
+description
+
+msg_ok "Completed successfully!\n"
+echo -e "${CREATING}${GN}WiiM Universal Remote setup has been successfully initialized!${CL}"
+echo -e "${INFO}${YW}Access it using the following URL:${CL}"
+echo -e "${GATEWAY}${BGN}http://${IP}:3000${CL}"
