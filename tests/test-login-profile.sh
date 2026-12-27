@@ -313,16 +313,36 @@ awk '/^motd_ssh$/ {motd=NR} /^customize$/ {custom=NR} /^cleanup_lxc$/ {cleanup=N
   END {exit !(motd && motd<custom && custom<cleanup && cleanup<migrate)}' "$installer"
 pass 'installation and update integration ordering, shared helper identical'
 
-# Retain the local update header from the previous validated revision.
-sed -n '/^function header_info() {$/,/^}$/p' "$ct" >"$test_dir/header.sh"
+# Exercise the header hook in the same shell, not separate command substitutions:
+# the framework calls it during initial setup and again while navigating menus.
+sed -n '/^WIIM_HEADER_PRINTED=0$/,/^}$/p' "$ct" >"$test_dir/header.sh"
 source "$test_dir/header.sh"
 curl() { printf 'UNEXPECTED NETWORK\n'; return 1; }
 clear() { printf 'UNEXPECTED CLEAR\n'; return 1; }
-header=$(header_info)
+{
+  printf 'BEFORE HEADER\n'
+  header_info "WiiM Universal Remote"
+  printf 'MENU: defaults\n'
+  header_info
+  printf 'MENU: advanced\n'
+  header_info "WiiM Universal Remote"
+  (header_info)
+  printf 'AFTER HEADER\n'
+} >"$test_dir/header.out"
+header=$(<"$test_dir/header.out")
 [[ $(grep -c '^WiiM Universal Remote$' <<<"$header") == 1 ]]
 [[ $(grep -c '^header_info "\$APP"$' "$ct") == 1 ]]
 [[ "$header" == *'Edwin Gallego (alfaxhoz-rgb)'* && "$header" == *'Greg Thibodeaux (gthibo)'* ]]
+[[ "$header" == *'BEFORE HEADER'*'MENU: defaults'*'MENU: advanced'*'AFTER HEADER'* ]]
 if [[ "$header" == *UNEXPECTED* || "$header" == *$'\033'* ]]; then exit 1; fi
-pass 'existing local update header prints once without remote lookup or clear'
+pass 'header hook prints once across repeated menu calls without clearing or fetching'
+
+# Independent script invocations must each print a header, even if the caller
+# happened to pass the variable in the environment.
+for invocation in 1 2; do
+  WIIM_HEADER_PRINTED=1 bash --noprofile --norc -ec 'source "$1"; header_info; header_info' _ "$test_dir/header.sh" >"$test_dir/header-$invocation"
+  [[ $(grep -c '^WiiM Universal Remote$' "$test_dir/header-$invocation") == 1 ]]
+done
+pass 'each independent invocation prints one header'
 
 printf '%s login-profile simulations passed.\n' "$passed"

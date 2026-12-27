@@ -63,6 +63,11 @@ curl() {
   local current
   current=$(<"$WIIM_APP_DIR/.installed-version") || return 1
   [[ "$*" == *--noproxy* && "${*: -1}" == http://127.0.0.1:3000/api/health ]] || return 1
+  if [[ "$current" == "$CURL_FAILURE_VERSION" ]]; then
+    printf 'curl: (7) Failed to connect\n' >&2
+    printf '000'
+    return 7
+  fi
   if [[ "$current" == "$UNHEALTHY_VERSION" ]]; then printf '503'; else printf '200'; fi
 }
 fetch_and_deploy_gh_tag() {
@@ -102,6 +107,7 @@ new_case() {
   WIIM_STAGE_VERSION_FILE="$HOME/.wiimuniversalremote-staging"
   SERVICE_ACTIVE=1
   UNHEALTHY_VERSION=""
+  CURL_FAILURE_VERSION=""
   FAIL_BUILD=0
   : >"$test_dir/service.log"
   make_app "$WIIM_APP_DIR" "$previous"
@@ -137,6 +143,15 @@ reject wiim_switch_version "$previous" "$target"
 wiim_recover_transaction
 assert_installed "$previous"
 pass 'HTTP 503 triggers restoration of previous release'
+
+new_case
+CURL_FAILURE_VERSION="$target"
+reject wiim_switch_version "$previous" "$target" 2>"$test_dir/health-failure.log"
+[[ $(grep -c 'health check failed after 15 attempts:' "$test_dir/health-failure.log") -eq 1 ]]
+grep -Fq 'curl exit 7: curl: (7) Failed to connect' "$test_dir/health-failure.log"
+wiim_recover_transaction
+assert_installed "$previous"
+pass 'persistent connection failure reports once and triggers rollback'
 
 new_case
 wiim_write_transaction PREPARED "$previous" "$target"

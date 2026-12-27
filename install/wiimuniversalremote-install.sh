@@ -207,21 +207,35 @@ systemctl daemon-reload
 systemctl start wiimuniversalremote
 msg_ok "Created WiiM Universal Remote service"
 
+# Keep this helper identical in the install and CT scripts.
+# Expected startup failures stay quiet; report the last failure on exhaustion.
+function wiim_health_check() {
+  local attempt status curl_rc last_error
+  for ((attempt = 1; attempt <= 15; attempt++)); do
+    if ! systemctl is-active --quiet wiimuniversalremote; then
+      last_error="systemd service is not active before the HTTP check"
+    elif status=$(curl --noproxy '*' --connect-timeout 2 --max-time 5 \
+      --silent --show-error --output /dev/null --write-out '%{http_code}' \
+      http://127.0.0.1:3000/api/health 2>&1); then
+      if [[ "$status" != '200' ]]; then
+        last_error="HTTP status $status (expected 200)"
+      elif ! systemctl is-active --quiet wiimuniversalremote; then
+        last_error="systemd service is not active after HTTP 200"
+      else
+        return 0
+      fi
+    else
+      curl_rc=$?
+      last_error="curl exit $curl_rc: $status"
+    fi
+    if ((attempt < 15)); then sleep 2; fi
+  done
+  printf 'WiiM Universal Remote health check failed after 15 attempts: %s\n' "$last_error" >&2
+  return 1
+}
+
 msg_info "Validating WiiM Universal Remote service health"
-WIIM_HEALTHY=0
-for ((WIIM_ATTEMPT = 1; WIIM_ATTEMPT <= 15; WIIM_ATTEMPT++)); do
-  if systemctl is-active --quiet wiimuniversalremote &&
-     WIIM_HTTP_STATUS=$(curl --noproxy '*' --connect-timeout 2 --max-time 5 \
-       --silent --show-error --output /dev/null --write-out '%{http_code}' \
-       http://127.0.0.1:3000/api/health) &&
-     [[ "$WIIM_HTTP_STATUS" == "200" ]] &&
-     systemctl is-active --quiet wiimuniversalremote; then
-    WIIM_HEALTHY=1
-    break
-  fi
-  if ((WIIM_ATTEMPT < 15)); then sleep 2; fi
-done
-if [[ "$WIIM_HEALTHY" != "1" ]]; then
+if ! wiim_health_check; then
   systemctl stop wiimuniversalremote || true
   msg_error "WiiM Universal Remote service health validation failed"
   exit 1

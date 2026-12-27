@@ -26,8 +26,13 @@ if ! declare -F header_info variables color catch_errors start >/dev/null; then
 fi
 
 # Local header for this independent installer.
-# Preserve terminal history and avoid remote header lookups.
+# The framework calls this hook again when entering/redrawing its menus.
+# Print once per script invocation, without clearing or fetching a banner.
+# Keep the hook callable, and return success on subsequent calls.
+WIIM_HEADER_PRINTED=0
 function header_info() {
+  if [[ "${WIIM_HEADER_PRINTED:-0}" == 1 ]]; then return 0; fi
+  WIIM_HEADER_PRINTED=1
   printf '\n'
   printf '%s\n' "WiiM Universal Remote"
   printf '%s\n' "------------------------------------------------------------"
@@ -154,19 +159,30 @@ function wiim_validate_app_version() {
      -d "$1/.next/standalone/public" ]]
 }
 
+# Keep this helper identical in the install and CT scripts.
+# Expected startup failures stay quiet; report the last failure on exhaustion.
 function wiim_health_check() {
-  local attempt status
+  local attempt status curl_rc last_error
   for ((attempt = 1; attempt <= 15; attempt++)); do
-    if systemctl is-active --quiet wiimuniversalremote &&
-       status=$(curl --noproxy '*' --connect-timeout 2 --max-time 5 \
-         --silent --show-error --output /dev/null --write-out '%{http_code}' \
-         http://127.0.0.1:3000/api/health) &&
-       [[ "$status" == '200' ]] &&
-       systemctl is-active --quiet wiimuniversalremote; then
-      return 0
+    if ! systemctl is-active --quiet wiimuniversalremote; then
+      last_error="systemd service is not active before the HTTP check"
+    elif status=$(curl --noproxy '*' --connect-timeout 2 --max-time 5 \
+      --silent --show-error --output /dev/null --write-out '%{http_code}' \
+      http://127.0.0.1:3000/api/health 2>&1); then
+      if [[ "$status" != '200' ]]; then
+        last_error="HTTP status $status (expected 200)"
+      elif ! systemctl is-active --quiet wiimuniversalremote; then
+        last_error="systemd service is not active after HTTP 200"
+      else
+        return 0
+      fi
+    else
+      curl_rc=$?
+      last_error="curl exit $curl_rc: $status"
     fi
     if ((attempt < 15)); then sleep 2; fi
   done
+  printf 'WiiM Universal Remote health check failed after 15 attempts: %s\n' "$last_error" >&2
   return 1
 }
 

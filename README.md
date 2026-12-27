@@ -114,12 +114,23 @@ If the application build fails before the switch, the production tree is not rep
 
 A committed release must pass validation again before cleanup. If it becomes unhealthy after commit, or the transaction/filesystem layout is inconsistent, the updater stops and retains the remaining evidence instead of guessing or deleting an unverified copy. Recovery is not a substitute for a Proxmox backup. Once cleanup finishes, the previous release is no longer retained locally. An interrupted build may leave staging files until the next successful cleanup.
 
+Health validation during installation, updates and recovery uses up to 15
+attempts, a two-second delay between failed attempts, a two-second connection
+timeout and a five-second request timeout. A successful check requires an
+active systemd service both before and after an HTTP 200 response from the
+local endpoint, with a successful curl exit status. Transient connection errors
+are kept quiet; if all attempts fail, the final failure reason is reported and
+the existing failure/rollback path is taken.
+
 Recovery is performed when the updater is invoked, not automatically at container boot. The framework and updater may still require network access to load their scripts. The service may temporarily be unavailable following a host failure or interruption during the switching phase.
 
 ### Login banner and automated maintenance
 
-The integration uses a local update header rather than downloading a remote
-banner. It does not clear the terminal before printing the application name.
+The integration uses a local installer/update header rather than downloading a
+remote banner. It prints once per script invocation, even when Community
+Scripts calls the header hook again during menu navigation. Subsequent calls
+return success without printing or clearing the terminal. The login profile
+is separate and continues to display on every login.
 The container's v2 login profile follows the standard Community Scripts layout:
 a bold yellow title, icons, yellow labels, red values and a green hostname. It
 credits Edwin Gallego as the LXC maintainer, Greg Thibodeaux as the application
@@ -187,7 +198,16 @@ If an update cannot recover, do not manually delete the transaction, staging or 
 
 ## Validation and testing
 
-The maintainer has validated a fresh non-root installation, service permissions, WiiM controls, LXC reboot and a no-update run on Proxmox. The login-screen clearing problem was reproduced and the manual fix verified with Proxmox Unified Updater. The v1 automatic migration, unchanged profile and original backup across repeated updates, and a full PUU maintenance run were verified on Proxmox. That run also showed that an interactive-only banner is not sufficient for PUU. The v2 revision has been checked with offline Linux simulations; its fresh installation, migration and visual behavior still need to be validated on a real LXC and through PUU. A real update to a newer upstream tag and rollback remain to be validated.
+The maintainer has validated a fresh non-root installation, service permissions,
+WiiM controls, LXC reboot and a no-update run on Proxmox. The v2 login profile
+was validated on Proxmox VE 9.3.1: migration from v1, idempotence, preservation
+of the original backup, a full PUU 0.1.2 maintenance run, automatic console
+display, and a fresh installation using the public README command. The new
+installation also passed service hardening, permission and version-marker
+checks and the seven functional UI checks. The single-display installer
+header and quiet health-check refinements have been tested in offline Linux
+simulations; live verification of those refinements remains pending. A real
+update to a newer upstream tag and rollback remain to be validated.
 
 On a Linux system with Bash 4+, GNU utilities, Python 3 and util-linux, run the offline tests:
 
@@ -197,9 +217,15 @@ bash -n install/wiimuniversalremote-install.sh
 python3 -m json.tool json/wiimuniversalremote.json >/dev/null
 bash tests/test-update.sh
 bash tests/test-login-profile.sh
+bash tests/test-health-check.sh
 ```
 
-The transaction tests simulate service operations, ownership, application builds and HTTP responses; they do not contact upstream or run a real build or Proxmox service. The login-profile tests use temporary files, simulated root ownership and real Linux pseudo-terminals (util-linux script); they never write to the system profile directory. They check migration from the exact v1 profile, preservation of backups and edits, idempotence, ANSI colors and the absence of clear-screen sequences in interactive and PUU-style noninteractive login sessions. Validate the new login-profile migration on a disposable LXC and through PUU before treating the revision as live-tested.
+The transaction tests simulate service operations, ownership, application builds and HTTP responses; they do not contact upstream or run a real build or Proxmox service. The login-profile tests use temporary files, simulated root ownership and real Linux pseudo-terminals (util-linux script); they never write to the system profile directory. They check migration from the exact v1 profile, preservation of backups and edits, idempotence, ANSI colors and the absence of clear-screen sequences in interactive and PUU-style noninteractive login sessions. The health-check tests simulate temporary and permanent HTTP/connection
+failures, inactive services, retry counts and delays, and installation success
+and failure decisions. Header tests simulate repeated framework menu calls
+and independent invocations; the live framework menus are not executed in
+these offline tests. Repeat the live checks on a disposable LXC for future
+changes to the integration or framework.
 
 Recommended live validation checklist:
 
@@ -212,6 +238,8 @@ Recommended live validation checklist:
 - [ ] `update` reports no update if the installed tag is current.
 - [ ] v1 migrates to v2 even when no application update is available; repeat the update and verify that profile and original backup hashes and timestamps do not change.
 - [ ] PUU and interactive login display the credited, colored banner without clearing prior output.
+- [ ] Installer header is shown only once with both default and advanced menu paths; the menus still function.
+- [ ] Startup health checks do not print temporary curl errors, and a permanent failure is still diagnosed.
 - [ ] Update to a newer real upstream stable tag; verify version markers, unchanged configuration, resource usage and application health.
 - [ ] Exercise rollback on an isolated test container or snapshot; do not manufacture upstream releases or test by corrupting a production container.
 
