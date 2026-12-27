@@ -377,41 +377,37 @@ function wiim_prepare_staging() {
 # Keep this block identical in the CT and install scripts: no extra network fetch.
 function wiim_render_login_profile() {
   cat <<'PROFILE'
-# WiiM Universal Remote LXC integration: managed login profile (v1).
-# Display only in interactive login shells; never clear the terminal.
-case "$-" in
-  *i*)
-    if [ -t 1 ]; then
-      (
-        if [ "${TERM:-dumb}" != dumb ]; then
-          label_color=$(printf '\033[33m')
-          value_color=$(printf '\033[1;92m')
-          reset_color=$(printf '\033[0m')
-        else
-          label_color= value_color= reset_color=
-        fi
-        os=$(if [ -r /etc/os-release ]; then
-          . /etc/os-release
-        fi
-        printf '%s - Version: %s' "${NAME:-Linux}" "${VERSION_ID:-unknown}")
-        host=$(hostname 2>/dev/null || uname -n 2>/dev/null || printf 'Unknown')
-        address=$(ip -4 route get 1 2>/dev/null |
-          sed -n 's/.* src \([0-9.]\+\).*/\1/p' | head -n 1) || address=
-        printf '\n%sWiiM Universal Remote LXC Container%s\n\n' "$label_color" "$reset_color"
-        printf '  %sMaintainer:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'Edwin Gallego (alfaxhoz-rgb)' "$reset_color"
-        printf '  %sGitHub:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'https://github.com/alfaxhoz-rgb/wiim-universal-remote-lxc' "$reset_color"
-        printf '  %sOriginal application:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'Greg Thibodeaux (gthibo)' "$reset_color"
-        printf '  %sSource:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'https://github.com/gthibo/wiim-universal-remote' "$reset_color"
-        # Keep this credit human-readable; the upstream MOTD updater uses a
-        # case-sensitive ownership check for its own repository slug.
-        printf '  %sFramework:%s %s%s%s\n\n' "$label_color" "$reset_color" "$value_color" 'Community Scripts' "$reset_color"
-        printf '  %sOS:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" "$os" "$reset_color"
-        printf '  %sHostname:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" "$host" "$reset_color"
-        printf '  %sIP Address:%s %s%s%s\n\n' "$label_color" "$reset_color" "$value_color" "${address:-Unavailable}" "$reset_color"
-      )
-    fi
-    ;;
-esac
+# WiiM Universal Remote LXC integration: managed login profile (v2).
+# Display in interactive and automated login shells; never clear the terminal.
+(
+  if [ "${TERM:-}" != dumb ]; then
+    label_color=$(printf '\033[33m')
+    value_color=$(printf '\033[1;91m')
+    title_color=$(printf '\033[1;33m')
+    host_color=$(printf '\033[1;92m')
+    reset_color=$(printf '\033[0m')
+  else
+    label_color= value_color= title_color= host_color= reset_color=
+  fi
+  os=$(if [ -r /etc/os-release ]; then
+    . /etc/os-release
+  fi
+  printf '%s - Version: %s' "${NAME:-Linux}" "${VERSION_ID:-unknown}")
+  host=$(hostname 2>/dev/null || uname -n 2>/dev/null || printf 'Unknown')
+  address=$(ip -4 route get 1 2>/dev/null |
+    sed -n 's/.* src \([0-9.]\+\).*/\1/p' | head -n 1) || address=
+  printf '\n%sWiiM Universal Remote LXC Container%s\n\n' "$title_color" "$reset_color"
+  printf '    🌐   %sMaintainer:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'Edwin Gallego (alfaxhoz-rgb)' "$reset_color"
+  printf '    🔗   %sGitHub:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'https://github.com/alfaxhoz-rgb/wiim-universal-remote-lxc' "$reset_color"
+  printf '    👤   %sOriginal application:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'Greg Thibodeaux (gthibo)' "$reset_color"
+  printf '    🔗   %sSource:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'https://github.com/gthibo/wiim-universal-remote' "$reset_color"
+  # Keep this credit human-readable; the upstream MOTD updater uses a
+  # case-sensitive ownership check for its own repository slug.
+  printf '    ⚙️   %sFramework:%s %s%s%s\n\n' "$label_color" "$reset_color" "$value_color" 'Community Scripts' "$reset_color"
+  printf '    🖥️   %sOS:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" "$os" "$reset_color"
+  printf '    🏠   %sHostname:%s %s%s%s\n' "$label_color" "$reset_color" "$host_color" "$host" "$reset_color"
+  printf '    💡   %sIP Address:%s %s%s%s\n\n' "$label_color" "$reset_color" "$value_color" "${address:-Unavailable}" "$reset_color"
+)
 PROFILE
 }
 
@@ -457,7 +453,16 @@ IP
      "${lines[6]}" =~ $ip_re ]]
 }
 
-# Replace only a recognized framework profile; never overwrite user changes,
+# Recognize the exact previously shipped v1 profile, not just its marker.
+# An administrator-edited v1 or v2 profile is deliberately not replaced.
+function wiim_is_known_login_profile() {
+  local digest
+  if wiim_is_standard_login_profile "$1"; then return 0; fi
+  digest=$(sha256sum -- "$1") || return 1
+  [[ "${digest%% *}" == '274f8cb6a047509d037417981f00f2b38d8ab2cf8571c7f7141b8e3e86e738f4' ]]
+}
+
+# Replace only a recognized framework or v1 profile; never overwrite user changes,
 # symlinks or an unsafe file. Leave a deliberately absent profile alone on update.
 function wiim_configure_login_profile() {
   local profile="$1" mode="$2" tmp backup snapshot permissions
@@ -486,7 +491,7 @@ function wiim_configure_login_profile() {
       rm -f -- "$tmp"
       return 0
     fi
-    if ! wiim_is_standard_login_profile "$profile"; then
+    if ! wiim_is_known_login_profile "$profile"; then
       rm -f -- "$tmp"
       msg_warn "Custom or unrecognized login profile preserved; inspect it manually if it clears the terminal"
       return 0
@@ -495,7 +500,7 @@ function wiim_configure_login_profile() {
     # profile.d *.sh glob. Refuse an unexpected backup object.
     snapshot=$(mktemp "${profile}.backup.XXXXXX") || { rm -f -- "$tmp"; return 1; }
     if ! cp -- "$profile" "$snapshot" || ! chown root:root "$snapshot" ||
-       ! chmod 600 "$snapshot" || ! wiim_is_standard_login_profile "$snapshot"; then
+       ! chmod 600 "$snapshot" || ! wiim_is_known_login_profile "$snapshot"; then
       rm -f -- "$tmp" "$snapshot"
       return 1
     fi

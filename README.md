@@ -120,24 +120,35 @@ Recovery is performed when the updater is invoked, not automatically at containe
 
 The integration uses a local update header rather than downloading a remote
 banner. It does not clear the terminal before printing the application name.
-The container's login profile is also migrated to a local, interactive-only
-banner that credits Edwin Gallego, Greg Thibodeaux and Community Scripts.
-Operating system, hostname and IPv4 address are resolved at login. Noninteractive
-login shells (including Proxmox Unified Updater) do not print this banner, even
-when a pseudo-terminal is attached.
+The container's v2 login profile follows the standard Community Scripts layout:
+a bold yellow title, icons, yellow labels, red values and a green hostname. It
+credits Edwin Gallego as the LXC maintainer, Greg Thibodeaux as the application
+author, and Community Scripts as the framework, with separate project links.
+Operating system, hostname and IPv4 address are resolved at login. The banner
+appears in interactive and noninteractive login shells, including the
+Proxmox Unified Updater (PUU) application-detection command (`bash -lc`).
+It never clears the terminal or scrollback. Colors are also emitted during
+automated login unless `TERM=dumb`; that setting retains the banner in plain text.
+As with the standard framework profile, automation that requires clean stdout
+should use a non-login shell or run the executable directly.
 
 On new installations the profile is applied after the framework's MOTD, console
 customization and cleanup functions. On existing installations it is applied
 under the update lock before application version selection or recovery; no new
 upstream release is required. The migration recognizes the standard WiiM
 Community Scripts profile, including a copy whose clear-screen line has already
-been removed. Recognized color variants are replaced atomically. The first
-recognized original is saved once as
-`/etc/profile.d/00_lxc-details.sh.wiim-original` (root-only, not sourced at login).
-An already identical profile is not rewritten. Unknown or edited profiles,
-symlinks and deliberately absent profiles on existing installations are preserved;
-inspect a custom profile manually if it still clears the terminal. An unsafe
-profile or failed cosmetic migration does not interrupt application maintenance.
+been removed, as well as the exact previously shipped v1 profile. The v1
+profile suppressed the banner in automated login shells; v2 restores it.
+Recognized profiles are replaced atomically. The first recognized original is
+saved once as `/etc/profile.d/00_lxc-details.sh.wiim-original` (root-only, not sourced
+at login). A pre-existing safe original backup is retained byte for byte, as are
+any separate manual backups. If a v1 profile has no original backup, the current
+v1 file is saved instead: the older framework contents cannot be reconstructed.
+An already identical v2 profile is not rewritten. Unknown or edited profiles
+(including edited v1/v2 profiles), symlinks and deliberately absent profiles on
+existing installations are preserved; inspect a custom profile manually if it
+still clears the terminal. An unsafe profile or failed cosmetic migration does
+not interrupt application maintenance.
 
 For a container that still has the old profile, run the first update from the
 Proxmox host without a login shell, for example (replace 112 with the actual CT ID):
@@ -147,7 +158,8 @@ pct exec 112 -- env PHS_SILENT=1 /usr/bin/update </dev/null
 ```
 
 This does not launch the old login profile before the migration can run. Subsequent
-updates can use the normal PUU workflow. The first update may install a new stable
+updates can use the normal PUU workflow. The v2 banner appears on the next login;
+it cannot retroactively change the output of the login that launched migration. The first update may install a new stable
 application release if one is available. No container reinstall or reboot is needed.
 The framework's unofficial-repository warning is intentionally retained.
 
@@ -175,9 +187,9 @@ If an update cannot recover, do not manually delete the transaction, staging or 
 
 ## Validation and testing
 
-The maintainer has validated a fresh non-root installation, service permissions, WiiM controls, LXC reboot and a no-update run on Proxmox. The login-screen clearing problem was also reproduced and the manual fix verified with Proxmox Unified Updater. This automated profile-migration revision has had static checks and Linux simulations; it still needs a live migration and fresh-install test. A real update to a newer upstream tag and rollback remain to be validated.
+The maintainer has validated a fresh non-root installation, service permissions, WiiM controls, LXC reboot and a no-update run on Proxmox. The login-screen clearing problem was reproduced and the manual fix verified with Proxmox Unified Updater. The v1 automatic migration, unchanged profile and original backup across repeated updates, and a full PUU maintenance run were verified on Proxmox. That run also showed that an interactive-only banner is not sufficient for PUU. The v2 revision has been checked with offline Linux simulations; its fresh installation, migration and visual behavior still need to be validated on a real LXC and through PUU. A real update to a newer upstream tag and rollback remain to be validated.
 
-On a Linux system with Bash 4+ and GNU utilities, run the offline tests:
+On a Linux system with Bash 4+, GNU utilities, Python 3 and util-linux, run the offline tests:
 
 ```bash
 bash -n ct/wiimuniversalremote.sh
@@ -187,7 +199,7 @@ bash tests/test-update.sh
 bash tests/test-login-profile.sh
 ```
 
-The transaction tests simulate service operations, ownership, application builds and HTTP responses; they do not contact upstream or run a real build or Proxmox service. The login-profile tests use temporary files, simulated root ownership and real Linux pseudo-terminals (util-linux script); they never write to the system profile directory. Validate the new login-profile migration on a disposable LXC and through PUU before treating the revision as live-tested.
+The transaction tests simulate service operations, ownership, application builds and HTTP responses; they do not contact upstream or run a real build or Proxmox service. The login-profile tests use temporary files, simulated root ownership and real Linux pseudo-terminals (util-linux script); they never write to the system profile directory. They check migration from the exact v1 profile, preservation of backups and edits, idempotence, ANSI colors and the absence of clear-screen sequences in interactive and PUU-style noninteractive login sessions. Validate the new login-profile migration on a disposable LXC and through PUU before treating the revision as live-tested.
 
 Recommended live validation checklist:
 
@@ -198,6 +210,8 @@ Recommended live validation checklist:
 - [ ] Optional authentication and client certificates work, if configured.
 - [ ] Service restarts and container reboots successfully; application remains accessible.
 - [ ] `update` reports no update if the installed tag is current.
+- [ ] v1 migrates to v2 even when no application update is available; repeat the update and verify that profile and original backup hashes and timestamps do not change.
+- [ ] PUU and interactive login display the credited, colored banner without clearing prior output.
 - [ ] Update to a newer real upstream stable tag; verify version markers, unchanged configuration, resource usage and application health.
 - [ ] Exercise rollback on an isolated test container or snapshot; do not manufacture upstream releases or test by corrupting a production container.
 

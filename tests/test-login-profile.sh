@@ -40,12 +40,49 @@ echo -e "  🏠  \033[m\033[33mHostname: \033[1;92mwiimremote\033[m"
 echo -e "  💡  \033[m\033[33mIP Address: \033[1;91m$(ip -4 route get 1 2>/dev/null | sed -n 's/.* src \([0-9.]\+\).*/\1/p' | head -1)\033[m"
 echo ""
 PROFILE
+cat >"$test_dir/v1" <<'PROFILE'
+# WiiM Universal Remote LXC integration: managed login profile (v1).
+# Display only in interactive login shells; never clear the terminal.
+case "$-" in
+  *i*)
+    if [ -t 1 ]; then
+      (
+        if [ "${TERM:-dumb}" != dumb ]; then
+          label_color=$(printf '\033[33m')
+          value_color=$(printf '\033[1;92m')
+          reset_color=$(printf '\033[0m')
+        else
+          label_color= value_color= reset_color=
+        fi
+        os=$(if [ -r /etc/os-release ]; then
+          . /etc/os-release
+        fi
+        printf '%s - Version: %s' "${NAME:-Linux}" "${VERSION_ID:-unknown}")
+        host=$(hostname 2>/dev/null || uname -n 2>/dev/null || printf 'Unknown')
+        address=$(ip -4 route get 1 2>/dev/null |
+          sed -n 's/.* src \([0-9.]\+\).*/\1/p' | head -n 1) || address=
+        printf '\n%sWiiM Universal Remote LXC Container%s\n\n' "$label_color" "$reset_color"
+        printf '  %sMaintainer:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'Edwin Gallego (alfaxhoz-rgb)' "$reset_color"
+        printf '  %sGitHub:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'https://github.com/alfaxhoz-rgb/wiim-universal-remote-lxc' "$reset_color"
+        printf '  %sOriginal application:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'Greg Thibodeaux (gthibo)' "$reset_color"
+        printf '  %sSource:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" 'https://github.com/gthibo/wiim-universal-remote' "$reset_color"
+        # Keep this credit human-readable; the upstream MOTD updater uses a
+        # case-sensitive ownership check for its own repository slug.
+        printf '  %sFramework:%s %s%s%s\n\n' "$label_color" "$reset_color" "$value_color" 'Community Scripts' "$reset_color"
+        printf '  %sOS:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" "$os" "$reset_color"
+        printf '  %sHostname:%s %s%s%s\n' "$label_color" "$reset_color" "$value_color" "$host" "$reset_color"
+        printf '  %sIP Address:%s %s%s%s\n\n' "$label_color" "$reset_color" "$value_color" "${address:-Unavailable}" "$reset_color"
+      )
+    fi
+    ;;
+esac
+PROFILE
 profile="$test_dir/00_lxc-details.sh"
 backup="$profile.wiim-original"
 reset_case() { rm -f -- "$profile" "$backup"; }
 standard_case() { reset_case; cp "$test_dir/standard" "$profile"; chmod 755 "$profile"; }
 managed() {
-  grep -Fq 'managed login profile (v1)' "$profile"
+  grep -Fq 'managed login profile (v2)' "$profile"
   sh -n "$profile"
   if grep -Fq 'community-scripts' "$profile" ||
      grep -Eq '3J|2J|^[[:space:]]*(clear|tput)([[:space:]]|$)' "$profile"; then
@@ -139,6 +176,52 @@ wiim_configure_login_profile "$profile" update
 cmp -s "$profile" "$test_dir/edited-managed"
 pass 'user edits to a managed profile are preserved'
 
+# Exact v1 migration must preserve the original backup and any manual .bak.
+reset_case
+cp "$test_dir/v1" "$profile"
+chmod 755 "$profile"
+cp "$test_dir/standard" "$backup"
+chmod 600 "$backup"
+cp "$test_dir/standard" "$profile.bak"
+backup_stat=$(command stat -c '%i:%Y:%a' "$backup")
+manual_stat=$(command stat -c '%i:%Y:%a' "$profile.bak")
+wiim_configure_login_profile "$profile" update
+managed
+cmp -s "$backup" "$test_dir/standard"
+cmp -s "$profile.bak" "$test_dir/standard"
+[[ "$(command stat -c '%i:%Y:%a' "$backup")" == "$backup_stat" ]]
+[[ "$(command stat -c '%i:%Y:%a' "$profile.bak")" == "$manual_stat" ]]
+profile_stat=$(command stat -c '%i:%Y:%a' "$profile")
+wiim_configure_login_profile "$profile" update
+[[ "$(command stat -c '%i:%Y:%a' "$profile")" == "$profile_stat" ]]
+[[ "$(command stat -c '%i:%Y:%a' "$backup")" == "$backup_stat" ]]
+pass 'exact v1 migrates to v2 once, retaining original and manual backups'
+
+reset_case
+cp "$test_dir/v1" "$profile"
+wiim_configure_login_profile "$profile" update
+managed
+cmp -s "$backup" "$test_dir/v1"
+[[ "$(command stat -c '%a' "$backup")" == 600 ]]
+pass 'v1 without original backup is saved once before migration'
+
+reset_case
+cp "$test_dir/v1" "$profile"
+printf '# local v1 change\n' >>"$profile"
+cp "$profile" "$test_dir/edited-v1"
+wiim_configure_login_profile "$profile" update
+cmp -s "$profile" "$test_dir/edited-v1"
+[[ ! -e "$backup" ]]
+pass 'edited v1 is preserved even with an unchanged managed marker'
+
+reset_case
+cp "$test_dir/v1" "$profile"
+ln -s "$test_dir/standard" "$backup"
+if wiim_configure_login_profile "$profile" update; then exit 1; fi
+cmp -s "$profile" "$test_dir/v1"
+[[ -L "$backup" ]]
+pass 'v1 migration refuses unsafe original backup'
+
 reset_case
 wiim_configure_login_profile "$profile" update
 [[ ! -e "$profile" && ! -e "$backup" ]]
@@ -148,11 +231,6 @@ wiim_configure_login_profile "$profile" install
 managed
 [[ ! -e "$backup" ]]
 pass 'missing profile created on fresh install'
-
-# No output in a noninteractive shell, even if a pseudo-terminal is present.
-output=$(bash --noprofile --norc -c 'source "$1"; printf "%s" "UNCHANGED"' _ "$profile")
-[[ "$output" == UNCHANGED ]]
-pass 'noninteractive shell does not print a banner'
 
 # Real pseudo-terminal, stubbed hostname/address commands. Nothing touches /etc.
 mkdir "$test_dir/bin"
@@ -168,22 +246,61 @@ chmod +x "$test_dir/bin/"*
 export PATH="$test_dir/bin:$PATH"
 export TERM=xterm-256color
 export WIIM_TEST_PROFILE="$profile"
-script -q -e -c 'bash --noprofile --norc -c '\''printf "BEFORE LOGIN\n"; source "$WIIM_TEST_PROFILE"; printf "AFTER LOGIN\n"'\''' /dev/null </dev/null >"$test_dir/noninteractive-pty"
-grep -Fq 'BEFORE LOGIN' "$test_dir/noninteractive-pty"
-grep -Fq 'AFTER LOGIN' "$test_dir/noninteractive-pty"
-if grep -Fq 'WiiM Universal Remote' "$test_dir/noninteractive-pty"; then exit 1; fi
-pass 'PUU-style noninteractive pseudo-terminal stays quiet'
+# Simulate the profile.d sourcing hook using BASH_ENV for noninteractive
+# login shells. The real /etc/profile is not modified. Reset PATH after login.
+export WIIM_TEST_BIN="$test_dir/bin"
+cat >"$test_dir/bin/update" <<'EOF'
+#!/bin/sh
+printf '%s\n' 'UPDATE STUB'
+EOF
+chmod +x "$test_dir/bin/update"
+cat >"$test_dir/login-hook" <<'EOF'
+export PATH="$WIIM_TEST_BIN:$PATH"
+if shopt -q login_shell; then
+  . "$WIIM_TEST_PROFILE"
+fi
+EOF
+export BASH_ENV="$test_dir/login-hook"
+check_banner() {
+  local output="$1"
+  for expected in 'BEFORE LOGIN' 'AFTER LOGIN' 'WiiM Universal Remote LXC Container' \
+    '🌐' '🔗' '👤' '⚙️' '🖥️' '🏠' '💡' \
+    'Edwin Gallego (alfaxhoz-rgb)' 'Greg Thibodeaux (gthibo)' 'Community Scripts' \
+    'wiim-test-host' '192.0.2.62' 'OS:'; do
+    grep -Fq "$expected" "$output"
+  done
+  [[ $(grep -Fc 'WiiM Universal Remote LXC Container' "$output") == 1 ]]
+  # Every escape in the fixture output must be an SGR color, never cursor
+  # movement, terminal erase, or a scrollback-clear sequence.
+  python3 - "$output" <<'PYTEST'
+import pathlib, re, sys
+b = pathlib.Path(sys.argv[1]).read_bytes()
+assert b.index(b'BEFORE LOGIN') < b.index(b'WiiM Universal Remote LXC Container') < b.index(b'AFTER LOGIN')
+assert b'\x1b' not in re.sub(rb'\x1b\[[0-9;]*m', b'', b)
+PYTEST
+}
+# PUU uses a noninteractive login shell to detect the update executable.
+{ printf 'BEFORE LOGIN\n'; bash -lc 'command -v update >/dev/null || exit 42' </dev/null; printf 'AFTER LOGIN\n'; } >"$test_dir/noninteractive"
+check_banner "$test_dir/noninteractive"
+grep -Fq $'\033[1;91m' "$test_dir/noninteractive"
+grep -Fq $'\033[1;33m' "$test_dir/noninteractive"
+pass 'PUU-style noninteractive login displays the standard banner and preserves output'
 
-script -q -e -c 'bash --noprofile --norc -ic '\''printf "BEFORE LOGIN\n"; source "$WIIM_TEST_PROFILE"; printf "AFTER LOGIN\n"'\''' /dev/null </dev/null >"$test_dir/interactive-pty"
-for expected in 'BEFORE LOGIN' 'AFTER LOGIN' 'WiiM Universal Remote LXC Container' \
-  'Edwin Gallego (alfaxhoz-rgb)' 'Greg Thibodeaux (gthibo)' 'Community Scripts' \
-  'wiim-test-host' '192.0.2.62' 'OS:'; do
-  grep -Fq "$expected" "$test_dir/interactive-pty"
-done
-for escape in $'\033[3J' $'\033[2J' $'\033[H'; do
-  if grep -Fq "$escape" "$test_dir/interactive-pty"; then exit 1; fi
-done
-pass 'interactive pseudo-terminal displays dynamic details without clearing'
+script -q -e -c 'printf "BEFORE LOGIN\n"; bash -lc '\''command -v update >/dev/null || exit 42'\''; rc=$?; printf "AFTER LOGIN\n"; exit "$rc"' /dev/null </dev/null >"$test_dir/noninteractive-pty"
+check_banner "$test_dir/noninteractive-pty"
+pass 'PUU-style noninteractive login with pseudo-terminal displays the banner without clearing'
+
+{ printf 'BEFORE LOGIN\n'; TERM=dumb bash -lc 'command -v update >/dev/null || exit 42' </dev/null; printf 'AFTER LOGIN\n'; } >"$test_dir/dumb"
+check_banner "$test_dir/dumb"
+if grep -Fq $'\033' "$test_dir/dumb"; then exit 1; fi
+pass 'TERM=dumb retains the banner without ANSI colors'
+
+# Interactive login: source the fixture in a real interactive login shell.
+# Disable system startup files to keep the harness isolated from host settings.
+unset BASH_ENV
+script -q -e -c 'bash --noprofile --norc -ilc '\''printf "BEFORE LOGIN\n"; source "$WIIM_TEST_PROFILE"; printf "AFTER LOGIN\n"'\''' /dev/null </dev/null >"$test_dir/interactive-pty"
+check_banner "$test_dir/interactive-pty"
+pass 'interactive login pseudo-terminal displays dynamic details without clearing'
 
 # Verify the two real entrypoints call the same helper at the intended points.
 awk '/^function update_script\(\)/ {inside=1}
